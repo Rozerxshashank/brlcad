@@ -60,6 +60,10 @@ jobs:
           if (-not $source) { throw 'No togl.c in the archive' }
           Copy-Item $source.Directory.FullName bext/togl/togl -Recurse
 
+      # Togl's build file with the Windows library fixes being tried out here.
+      - name: Use the Togl build fixes
+        run: Copy-Item brlcad/.github/togl_windows/togl_cmake.patch bext/togl/togl_cmake.patch -Force
+
       - name: Build Tcl, Tk and Togl
         run: |
           New-Item -ItemType Directory -Force results | Out-Null
