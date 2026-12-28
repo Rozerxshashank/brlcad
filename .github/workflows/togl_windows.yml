@@ -1,0 +1,142 @@
+# Find out whether GitHub's Windows runners can test graphical programs.
+#
+# Opens a Tk window with a Togl OpenGL widget in it, draws, and reads the
+# pixels back, first with the OpenGL that comes with Windows and then with
+# Mesa's software renderer.
+
+name: Togl on Windows
+
+on:
+  push:
+    branches: [togl-windows-ci]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  BEXT_SHA: 18091f83154b767627c9c0cf59f9fcd026c97128
+  BEXT_RUN: 51694662243
+  MESA_URL: https://github.com/pal1000/mesa-dist-win/releases/download/26.3.3/mesa3d-26.3.3-release-msvc.7z
+  MESA_SHA256: 13e1eac06eae95235d9fc539479e76249aae620073db2a9f3724c25a4d92f48c
+
+jobs:
+  togl:
+    name: Togl window test
+    runs-on: windows-2025
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Setup - CMake
+        uses: lukka/get-cmake@latest
+
+      - name: Add cl.exe to PATH
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          path: brlcad
+
+      - name: Download the published bext build
+        id: download
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download $env:BEXT_RUN -R BRL-CAD/bext -n "bext-windows-2025-X64-release-$env:BEXT_SHA" -D "$env:RUNNER_TEMP/download"
+          if ($LASTEXITCODE) { throw 'Could not download the bext build' }
+          New-Item -ItemType Directory -Force "$env:RUNNER_TEMP/bext_output" | Out-Null
+          $archive = Get-ChildItem "$env:RUNNER_TEMP/download" -Filter *.tar.gz -Recurse | Select-Object -First 1
+          cmake -E chdir "$env:RUNNER_TEMP/bext_output" cmake -E tar xzf $archive.FullName
+          if ($LASTEXITCODE) { throw 'Could not unpack the bext build' }
+
+      - name: Checkout bext
+        if: steps.download.outcome == 'failure'
+        uses: actions/checkout@v6
+        with:
+          repository: BRL-CAD/bext
+          ref: ${{ env.BEXT_SHA }}
+          path: bext
+
+      - name: Build Tcl, Tk and Togl
+        if: steps.download.outcome == 'failure'
+        run: |
+          Remove-Item -Recurse -Force "$env:RUNNER_TEMP/bext_output" -ErrorAction SilentlyContinue
+          cmake -S bext -B bext_build -G Ninja -DCMAKE_C_COMPILER=cl.exe -DCMAKE_CXX_COMPILER=cl.exe -DCMAKE_BUILD_TYPE=Release -DENABLE_ALL=ON -DUSE_BRLCAD=OFF -DUSE_GDAL=OFF -DUSE_QT=OFF -DUSE_APPLESEED=OFF -DUSE_OSPRAY=OFF -DUSE_TCL=ON -DBEXT_TCL_ENABLE_DATABASE_PACKAGES=OFF -DGIT_SHALLOW_CLONE=ON -DEXT_BUILD_VERBOSE=ON "-DCMAKE_INSTALL_PREFIX=$env:RUNNER_TEMP/bext_output"
+          if ($LASTEXITCODE) { throw 'bext configure failed' }
+          cmake --build bext_build --target TOGL_BLD-install
+          if ($LASTEXITCODE) { throw 'bext build failed' }
+
+      - name: Build the test
+        run: |
+          $root = (Get-ChildItem "$env:RUNNER_TEMP/bext_output" -Directory -Recurse -Depth 2 -Filter install | Select-Object -First 1).FullName
+          if (-not $root) { throw 'No install directory in the bext output' }
+          "BEXT_ROOT=$root" >> $env:GITHUB_ENV
+          Get-ChildItem "$root/lib", "$root/bin" | Where-Object Name -Match '^(tcl|tk|togl)' | Select-Object FullName | Format-Table -AutoSize | Out-String -Width 200
+          function Find-Lib($pattern) {
+            $lib = Get-ChildItem "$root/lib" -File | Where-Object Name -Match $pattern | Select-Object -First 1
+            if (-not $lib) { throw "No library matches $pattern" }
+            $lib.FullName
+          }
+          $libs = (Find-Lib '^togl\.lib$'), (Find-Lib '^tcl8\.?6t?\.lib$'), (Find-Lib '^tk8\.?6t?\.lib$')
+          New-Item -ItemType Directory -Force windows, mesa, results | Out-Null
+          cl /nologo /W3 /MD "/I$root/include" brlcad/.github/togl_windows/togl_window.c /Fe:windows\togl_window.exe /link $libs opengl32.lib user32.lib gdi32.lib
+          if ($LASTEXITCODE) { throw 'The test did not compile' }
+          Copy-Item windows/togl_window.exe mesa/
+
+      - name: Get Mesa
+        run: |
+          Invoke-WebRequest $env:MESA_URL -OutFile mesa.7z
+          if ((Get-FileHash mesa.7z -Algorithm SHA256).Hash -ne $env:MESA_SHA256) { throw 'Mesa checksum mismatch' }
+          7z x mesa.7z -omesa_dist -y | Out-Null
+          if ($LASTEXITCODE) { throw 'Could not unpack Mesa' }
+          Copy-Item mesa_dist/x64/*.dll mesa/
+
+      - name: Run the test
+        run: |
+          $env:PATH = "$env:BEXT_ROOT\bin;$env:BEXT_ROOT\lib;$env:PATH"
+          $env:TCL_LIBRARY = "$env:BEXT_ROOT/lib/tcl8.6"
+          $env:TK_LIBRARY = "$env:BEXT_ROOT/lib/tk8.6"
+          $env:GALLIUM_DRIVER = 'llvmpipe'
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          $passed = @{}
+          foreach ($gl in 'windows', 'mesa') {
+            $log = "results/$gl.txt"
+            $test = Start-Process "$gl/togl_window.exe" -ArgumentList 8 -PassThru -NoNewWindow -RedirectStandardOutput $log -RedirectStandardError "results/$gl-errors.txt"
+            $null = $test.Handle
+            Start-Sleep 5
+            try {
+              $area = [System.Windows.Forms.SystemInformation]::VirtualScreen
+              $image = [System.Drawing.Bitmap]::new($area.Width, $area.Height)
+              $graphics = [System.Drawing.Graphics]::FromImage($image)
+              $graphics.CopyFromScreen($area.Location, [System.Drawing.Point]::Empty, $area.Size)
+              $image.Save("$PWD/results/$gl.png")
+            } catch {
+              Write-Host "::warning title=Screenshot ($gl)::$($_.Exception.Message)"
+            }
+            if ($test.WaitForExit(60000)) {
+              $ended = 'exit code {0} (0x{0:X8})' -f $test.ExitCode
+              $passed[$gl] = $test.ExitCode -eq 0
+            } else {
+              $test.Kill()
+              $ended = 'no answer after 60 seconds'
+              $passed[$gl] = $false
+            }
+            $text = (@(Get-Content $log) + @(Get-Content "results/$gl-errors.txt") + $ended) -join "`n"
+            Write-Host $text
+            $level = if ($passed[$gl]) { 'notice' } else { 'warning' }
+            Write-Host "::$level title=Togl with $gl OpenGL::$($text.Replace('%', '%25').Replace("`n", '%0A'))"
+            "### Togl with $gl OpenGL`n``````text`n$text`n``````" >> $env:GITHUB_STEP_SUMMARY
+          }
+          if (-not $passed['mesa']) { throw 'The test failed with Mesa' }
+
+      - name: Upload the results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: togl-windows
+          path: results
