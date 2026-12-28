@@ -13,11 +13,11 @@ on:
 
 permissions:
   contents: read
-  actions: read
 
 env:
-  BEXT_SHA: 18091f83154b767627c9c0cf59f9fcd026c97128
-  BEXT_RUN: 51694662243
+  BEXT_SHA: 0e509ec14d275bf7d8690615bd0aded8f57bcab1
+  TOGL_URL: https://www.tcl3d.org/download/distributions/tcl3d-1.0.2.7z
+  TOGL_SHA256: 64a64e0f1847863ae399db71d05a603d7ca9a25338061e2298c9fc873f38a4e5
   MESA_URL: https://github.com/pal1000/mesa-dist-win/releases/download/26.3.3/mesa3d-26.3.3-release-msvc.7z
   MESA_SHA256: 13e1eac06eae95235d9fc539479e76249aae620073db2a9f3724c25a4d92f48c
 
@@ -41,40 +41,44 @@ jobs:
         with:
           path: brlcad
 
-      - name: Download the published bext build
-        id: download
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh run download $env:BEXT_RUN -R BRL-CAD/bext -n "bext-windows-2025-X64-release-$env:BEXT_SHA" -D "$env:RUNNER_TEMP/download"
-          if ($LASTEXITCODE) { throw 'Could not download the bext build' }
-          New-Item -ItemType Directory -Force "$env:RUNNER_TEMP/bext_output" | Out-Null
-          $archive = Get-ChildItem "$env:RUNNER_TEMP/download" -Filter *.tar.gz -Recurse | Select-Object -First 1
-          cmake -E chdir "$env:RUNNER_TEMP/bext_output" cmake -E tar xzf $archive.FullName
-          if ($LASTEXITCODE) { throw 'Could not unpack the bext build' }
-
       - name: Checkout bext
-        if: steps.download.outcome == 'failure'
         uses: actions/checkout@v6
         with:
           repository: BRL-CAD/bext
           ref: ${{ env.BEXT_SHA }}
           path: bext
 
-      - name: Build Tcl, Tk and Togl
-        if: steps.download.outcome == 'failure'
+      # bext has patches for Togl but not its source yet, and skips Togl
+      # when the source is missing.
+      - name: Get the Togl source
         run: |
-          Remove-Item -Recurse -Force "$env:RUNNER_TEMP/bext_output" -ErrorAction SilentlyContinue
-          cmake -S bext -B bext_build -G Ninja -DCMAKE_C_COMPILER=cl.exe -DCMAKE_CXX_COMPILER=cl.exe -DCMAKE_BUILD_TYPE=Release -DENABLE_ALL=ON -DUSE_BRLCAD=OFF -DUSE_GDAL=OFF -DUSE_QT=OFF -DUSE_APPLESEED=OFF -DUSE_OSPRAY=OFF -DUSE_TCL=ON -DBEXT_TCL_ENABLE_DATABASE_PACKAGES=OFF -DGIT_SHALLOW_CLONE=ON -DEXT_BUILD_VERBOSE=ON "-DCMAKE_INSTALL_PREFIX=$env:RUNNER_TEMP/bext_output"
-          if ($LASTEXITCODE) { throw 'bext configure failed' }
-          cmake --build bext_build --target TOGL_BLD-install
-          if ($LASTEXITCODE) { throw 'bext build failed' }
+          Invoke-WebRequest $env:TOGL_URL -OutFile tcl3d.7z
+          if ((Get-FileHash tcl3d.7z -Algorithm SHA256).Hash -ne $env:TOGL_SHA256) { throw 'Togl checksum mismatch' }
+          7z x tcl3d.7z -otcl3d -y | Out-Null
+          if ($LASTEXITCODE) { throw 'Could not unpack the Togl source' }
+          $source = Get-ChildItem tcl3d -Recurse -Filter togl.c | Select-Object -First 1
+          if (-not $source) { throw 'No togl.c in the archive' }
+          Copy-Item $source.Directory.FullName bext/togl/togl -Recurse
+
+      - name: Build Tcl, Tk and Togl
+        run: |
+          New-Item -ItemType Directory -Force results | Out-Null
+          function Invoke-Logged($log, [scriptblock] $command) {
+            & $command 2>&1 | Tee-Object $log
+            if ($LASTEXITCODE) {
+              $lines = @(Select-String -Path $log -Pattern 'error|failed' | Select-Object -First 25 -ExpandProperty Line) + '...' + @(Get-Content $log -Tail 25)
+              Write-Host "::error title=${log}::$(($lines -join "`n").Replace('%', '%25').Replace("`n", '%0A'))"
+              exit 1
+            }
+          }
+          Invoke-Logged results/bext-configure.txt {
+            cmake -S bext -B bext_build -G Ninja "-DCMAKE_C_COMPILER=cl.exe" "-DCMAKE_CXX_COMPILER=cl.exe" -DCMAKE_BUILD_TYPE=Release -DENABLE_ALL=ON -DUSE_BRLCAD=OFF -DUSE_GDAL=OFF -DUSE_QT=OFF -DUSE_APPLESEED=OFF -DUSE_OSPRAY=OFF -DUSE_TCL=ON -DBEXT_TCL_ENABLE_DATABASE_PACKAGES=OFF -DGIT_SHALLOW_CLONE=ON -DEXT_BUILD_VERBOSE=ON "-DCMAKE_INSTALL_PREFIX=$env:RUNNER_TEMP/bext_output"
+          }
+          Invoke-Logged results/bext-build.txt { cmake --build bext_build --target TOGL_BLD-install }
 
       - name: Build the test
         run: |
-          $root = (Get-ChildItem "$env:RUNNER_TEMP/bext_output" -Directory -Recurse -Depth 2 -Filter install | Select-Object -First 1).FullName
-          if (-not $root) { throw 'No install directory in the bext output' }
+          $root = "$env:RUNNER_TEMP/bext_output/install"
           "BEXT_ROOT=$root" >> $env:GITHUB_ENV
           Get-ChildItem "$root/lib", "$root/bin" | Where-Object Name -Match '^(tcl|tk|togl)' | Select-Object FullName | Format-Table -AutoSize | Out-String -Width 200
           function Find-Lib($pattern) {
@@ -84,8 +88,11 @@ jobs:
           }
           $libs = (Find-Lib '^togl\.lib$'), (Find-Lib '^tcl8\.?6t?\.lib$'), (Find-Lib '^tk8\.?6t?\.lib$')
           New-Item -ItemType Directory -Force windows, mesa, results | Out-Null
-          cl /nologo /W3 /MD "/I$root/include" brlcad/.github/togl_windows/togl_window.c /Fe:windows\togl_window.exe /link $libs opengl32.lib user32.lib gdi32.lib
-          if ($LASTEXITCODE) { throw 'The test did not compile' }
+          cl /nologo /W3 /MD "/I$root/include" brlcad/.github/togl_windows/togl_window.c /Fe:windows\togl_window.exe /link $libs opengl32.lib user32.lib gdi32.lib 2>&1 | Tee-Object results/test-build.txt
+          if ($LASTEXITCODE) {
+            Write-Host "::error title=Test build::$((Get-Content results/test-build.txt) -join '%0A')"
+            exit 1
+          }
           Copy-Item windows/togl_window.exe mesa/
 
       - name: Get Mesa
