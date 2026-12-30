@@ -15,7 +15,7 @@ permissions:
   contents: read
 
 env:
-  BEXT_SHA: 0e509ec14d275bf7d8690615bd0aded8f57bcab1
+  BEXT_SHA: 85a075423120485163434f308539d453a4903232
   TOGL_URL: https://www.tcl3d.org/download/distributions/tcl3d-1.0.2.7z
   TOGL_SHA256: 64a64e0f1847863ae399db71d05a603d7ca9a25338061e2298c9fc873f38a4e5
   MESA_URL: https://github.com/pal1000/mesa-dist-win/releases/download/26.3.3/mesa3d-26.3.3-release-msvc.7z
@@ -60,9 +60,9 @@ jobs:
           if (-not $source) { throw 'No togl.c in the archive' }
           Copy-Item $source.Directory.FullName bext/togl/togl -Recurse
 
-      # Togl's build file with the Windows library fixes being tried out here.
-      - name: Use the Togl build fixes
-        run: Copy-Item brlcad/.github/togl_windows/togl_cmake.patch bext/togl/togl_cmake.patch -Force
+      # The Togl changes being tried out here.
+      - name: Use the new Togl patches
+        run: Copy-Item brlcad/.github/togl_windows/bext_togl/* bext/togl/ -Force
 
       - name: Build Tcl, Tk and Togl
         run: |
@@ -92,12 +92,14 @@ jobs:
           }
           $libs = (Find-Lib '^togl\.lib$'), (Find-Lib '^tcl8\.?6t?\.lib$'), (Find-Lib '^tk8\.?6t?\.lib$')
           New-Item -ItemType Directory -Force windows, mesa, results | Out-Null
-          cl /nologo /W3 /MD "/I$root/include" brlcad/.github/togl_windows/togl_window.c /Fe:windows\togl_window.exe /link $libs opengl32.lib user32.lib gdi32.lib 2>&1 | Tee-Object results/test-build.txt
-          if ($LASTEXITCODE) {
-            Write-Host "::error title=Test build::$((Get-Content results/test-build.txt) -join '%0A')"
-            exit 1
+          foreach ($test in 'togl_window', 'togl_host') {
+            cl /nologo /W3 /MD "/I$root/include" "brlcad/.github/togl_windows/$test.c" "/Fe:windows\$test.exe" /link $libs opengl32.lib user32.lib gdi32.lib 2>&1 | Tee-Object "results/$test-build.txt"
+            if ($LASTEXITCODE) {
+              Write-Host "::error title=$test build::$((Get-Content "results/$test-build.txt") -join '%0A')"
+              exit 1
+            }
           }
-          Copy-Item windows/togl_window.exe mesa/
+          Copy-Item windows/*.exe mesa/
 
       - name: Get Mesa
         run: |
@@ -142,8 +144,26 @@ jobs:
             $level = if ($passed[$gl]) { 'notice' } else { 'warning' }
             Write-Host "::$level title=Togl with $gl OpenGL::$($text.Replace('%', '%25').Replace("`n", '%0A'))"
             "### Togl with $gl OpenGL`n``````text`n$text`n``````" >> $env:GITHUB_STEP_SUMMARY
+
+            # The C API a display manager uses.
+            $log = "results/$gl-host.txt"
+            $test = Start-Process "$gl/togl_host.exe" -PassThru -NoNewWindow -RedirectStandardOutput $log -RedirectStandardError "results/$gl-host-errors.txt"
+            $null = $test.Handle
+            if ($test.WaitForExit(60000)) {
+              $ended = 'exit code {0} (0x{0:X8})' -f $test.ExitCode
+              $passed["$gl-host"] = $test.ExitCode -eq 0
+            } else {
+              $test.Kill()
+              $ended = 'no answer after 60 seconds'
+              $passed["$gl-host"] = $false
+            }
+            $text = (@(Get-Content $log) + @(Get-Content "results/$gl-host-errors.txt") + $ended) -join "`n"
+            Write-Host $text
+            $level = if ($passed["$gl-host"]) { 'notice' } else { 'warning' }
+            Write-Host "::$level title=Togl C API with $gl OpenGL::$($text.Replace('%', '%25').Replace("`n", '%0A'))"
+            "### Togl C API with $gl OpenGL`n``````text`n$text`n``````" >> $env:GITHUB_STEP_SUMMARY
           }
-          if (-not $passed['mesa']) { throw 'The test failed with Mesa' }
+          if ($passed.Values -contains $false) { throw 'A test failed' }
 
       - name: Upload the results
         if: always()

@@ -135,8 +135,19 @@ main(int argc, char **argv)
 	(const char *)glGetString(GL_RENDERER), (const char *)glGetString(GL_VERSION));
 
     check_frame(togl, "first frame");
+    /* Drawing right after a resize can be lost.  Compare a plain first and
+     * second frame with a frame drawn after an extra swap or a finish. */
     check("resize", eval(interp, "wm geometry . 400x300; update"));
-    check_frame(togl, "after resize");
+    check_frame(togl, "first frame after a resize");
+    check_frame(togl, "second frame after a resize");
+    check("second resize", eval(interp, "wm geometry . 440x340; update"));
+    Togl3d_MakeCurrent(togl);
+    Togl3d_SwapBuffers(togl);
+    check_frame(togl, "first frame after a resize and a swap");
+    check("third resize", eval(interp, "wm geometry . 380x280; update"));
+    Togl3d_MakeCurrent(togl);
+    glFinish();
+    check_frame(togl, "first frame after a resize and a finish");
 
     /* A list made in one widget should draw in the other. */
     if (eval(interp, "toplevel .top; wm geometry .top +500+60;"
