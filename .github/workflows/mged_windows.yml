@@ -122,8 +122,11 @@ jobs:
           $source = Get-ChildItem tcl3d -Recurse -Filter togl.c | Select-Object -First 1
           if (-not $source) { throw 'No togl.c in the archive' }
           Copy-Item $source.Directory.FullName bext/togl/togl -Recurse
+          # On Windows bext always wants a Python, but only looks for one when
+          # it builds the parts left out here.
+          $python = (Get-Command python.exe).Source.Replace('\', '/')
           Invoke-Logged results/togl-configure.txt {
-            cmake -S bext -B togl_build -G Ninja "-DCMAKE_C_COMPILER=cl.exe" "-DCMAKE_CXX_COMPILER=cl.exe" -DCMAKE_BUILD_TYPE=Release -DENABLE_ALL=ON -DUSE_BRLCAD=OFF -DUSE_GDAL=OFF -DUSE_QT=OFF -DUSE_APPLESEED=OFF -DUSE_OSPRAY=OFF -DUSE_TCL=ON -DBEXT_TCL_ENABLE_DATABASE_PACKAGES=OFF -DGIT_SHALLOW_CLONE=ON -DEXT_BUILD_VERBOSE=ON "-DCMAKE_INSTALL_PREFIX=$env:RUNNER_TEMP/togl_output"
+            cmake -S bext -B togl_build -G Ninja "-DCMAKE_C_COMPILER=cl.exe" "-DCMAKE_CXX_COMPILER=cl.exe" -DCMAKE_BUILD_TYPE=Release -DENABLE_ALL=ON -DUSE_BRLCAD=OFF -DUSE_GDAL=OFF -DUSE_QT=OFF -DUSE_APPLESEED=OFF -DUSE_OSPRAY=OFF -DUSE_TCL=ON -DBEXT_TCL_ENABLE_DATABASE_PACKAGES=OFF -DGIT_SHALLOW_CLONE=ON -DEXT_BUILD_VERBOSE=ON "-DPython3_EXECUTABLE=$python" "-DCMAKE_INSTALL_PREFIX=$env:RUNNER_TEMP/togl_output"
           }
           Invoke-Logged results/togl-build.txt { cmake --build togl_build --target TOGL_BLD-install }
           # Only Togl: BRL-CAD uses the Tcl and Tk of its own dependencies.
