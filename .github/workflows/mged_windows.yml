@@ -1,0 +1,214 @@
+# Try MGED with the togl display manager on a GitHub Windows runner.
+#
+# The dependencies, Togl and BRL-CAD are each kept in a cache, so changing
+# only the test does not build them again.
+
+name: MGED with Togl on Windows
+
+on:
+  push:
+    branches: [mged-windows-ci]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # bext with the Togl changes this branch needs.
+  TOGL_BEXT_REPOSITORY: Rozerxshashank/bext
+  TOGL_BEXT_SHA: b00b2117e022ee82bea39cd92e3df726107c7f2e
+  TOGL_URL: https://www.tcl3d.org/download/distributions/tcl3d-1.0.2.7z
+  TOGL_SHA256: 64a64e0f1847863ae399db71d05a603d7ca9a25338061e2298c9fc873f38a4e5
+  MESA_URL: https://github.com/pal1000/mesa-dist-win/releases/download/26.3.3/mesa3d-26.3.3-release-msvc.7z
+  MESA_SHA256: 13e1eac06eae95235d9fc539479e76249aae620073db2a9f3724c25a4d92f48c
+
+jobs:
+  mged:
+    name: MGED window test
+    runs-on: windows-2025
+    timeout-minutes: 350
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Setup - CMake
+        uses: lukka/get-cmake@latest
+
+      - name: Add cl.exe to PATH
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          path: brlcad
+
+      - name: Set up names
+        id: names
+        run: |
+          $pin = (Select-String -Path brlcad/CMakeLists.txt -Pattern '^\s*brlcad_bext_init\(([0-9a-f]{40})\)').Matches[0].Groups[1].Value
+          # Everything in the source tree except the test itself.
+          $tree = (git -C brlcad ls-tree HEAD | Where-Object { $_ -notmatch "`t\.github$" }) -join "`n"
+          $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($tree))).Substring(0, 16)
+          $togl = $env:TOGL_BEXT_SHA.Substring(0, 10)
+          "pin=$pin" >> $env:GITHUB_OUTPUT
+          "deps=mged-deps-1-$pin" >> $env:GITHUB_OUTPUT
+          "togl=mged-togl-1-$togl" >> $env:GITHUB_OUTPUT
+          "build=mged-build-1-$($pin.Substring(0, 10))-$togl-$hash" >> $env:GITHUB_OUTPUT
+          New-Item -ItemType Directory -Force results | Out-Null
+          @'
+          function Invoke-Logged($log, [scriptblock] $command) {
+            & $command 2>&1 | Tee-Object $log
+            if ($LASTEXITCODE) {
+              $lines = @(Select-String -Path $log -Pattern '(error|fatal)[ :]|FAILED' | Select-Object -First 25 -ExpandProperty Line) + '...' + @(Get-Content $log -Tail 25)
+              Write-Host "::error title=${log}::$(($lines -join "`n").Replace('%', '%25').Replace("`n", '%0A'))"
+              exit 1
+            }
+          }
+          '@ | Out-File logged.ps1 -Encoding utf8
+
+      # BRL-CAD's pinned dependencies, without the parts this test leaves out.
+      - name: Restore the dependencies
+        id: deps
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ runner.temp }}/bext_output
+          key: ${{ steps.names.outputs.deps }}
+
+      - name: Build the dependencies
+        if: steps.deps.outputs.cache-hit != 'true'
+        run: |
+          . ./logged.ps1
+          git clone --filter=blob:none https://github.com/BRL-CAD/bext.git "$env:RUNNER_TEMP/bext-src"
+          git -C "$env:RUNNER_TEMP/bext-src" -c advice.detachedHead=false checkout ${{ steps.names.outputs.pin }}
+          if ($LASTEXITCODE) { throw 'Could not check out bext' }
+          Invoke-Logged results/deps-configure.txt {
+            cmake -S "$env:RUNNER_TEMP/bext-src" -B "$env:RUNNER_TEMP/bext-build" -G Ninja "-DCMAKE_C_COMPILER=cl.exe" "-DCMAKE_CXX_COMPILER=cl.exe" -DCMAKE_BUILD_TYPE=Release -DENABLE_ALL=ON -DUSE_QT=OFF -DUSE_GDAL=OFF -DGIT_SHALLOW_CLONE=ON "-DCMAKE_INSTALL_PREFIX=$env:RUNNER_TEMP/bext_output"
+          }
+          Invoke-Logged results/deps-build.txt { cmake --build "$env:RUNNER_TEMP/bext-build" --parallel 2 }
+          cmake -E rm -rf "$env:RUNNER_TEMP/bext-src" "$env:RUNNER_TEMP/bext-build"
+
+      - name: Save the dependencies
+        if: steps.deps.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ runner.temp }}/bext_output
+          key: ${{ steps.names.outputs.deps }}
+
+      - name: Restore Togl
+        id: togl
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ runner.temp }}/togl
+          key: ${{ steps.names.outputs.togl }}
+
+      - name: Checkout bext with the new Togl
+        if: steps.togl.outputs.cache-hit != 'true'
+        uses: actions/checkout@v6
+        with:
+          repository: ${{ env.TOGL_BEXT_REPOSITORY }}
+          ref: ${{ env.TOGL_BEXT_SHA }}
+          path: bext
+
+      # bext has patches for Togl but not its source yet, and skips Togl
+      # when the source is missing.
+      - name: Build Togl
+        if: steps.togl.outputs.cache-hit != 'true'
+        run: |
+          . ./logged.ps1
+          Invoke-WebRequest $env:TOGL_URL -OutFile tcl3d.7z
+          if ((Get-FileHash tcl3d.7z -Algorithm SHA256).Hash -ne $env:TOGL_SHA256) { throw 'Togl checksum mismatch' }
+          7z x tcl3d.7z -otcl3d -y | Out-Null
+          if ($LASTEXITCODE) { throw 'Could not unpack the Togl source' }
+          $source = Get-ChildItem tcl3d -Recurse -Filter togl.c | Select-Object -First 1
+          if (-not $source) { throw 'No togl.c in the archive' }
+          Copy-Item $source.Directory.FullName bext/togl/togl -Recurse
+          Invoke-Logged results/togl-configure.txt {
+            cmake -S bext -B togl_build -G Ninja "-DCMAKE_C_COMPILER=cl.exe" "-DCMAKE_CXX_COMPILER=cl.exe" -DCMAKE_BUILD_TYPE=Release -DENABLE_ALL=ON -DUSE_BRLCAD=OFF -DUSE_GDAL=OFF -DUSE_QT=OFF -DUSE_APPLESEED=OFF -DUSE_OSPRAY=OFF -DUSE_TCL=ON -DBEXT_TCL_ENABLE_DATABASE_PACKAGES=OFF -DGIT_SHALLOW_CLONE=ON -DEXT_BUILD_VERBOSE=ON "-DCMAKE_INSTALL_PREFIX=$env:RUNNER_TEMP/togl_output"
+          }
+          Invoke-Logged results/togl-build.txt { cmake --build togl_build --target TOGL_BLD-install }
+          # Only Togl: BRL-CAD uses the Tcl and Tk of its own dependencies.
+          $from = "$env:RUNNER_TEMP/togl_output/install"
+          $to = "$env:RUNNER_TEMP/togl"
+          New-Item -ItemType Directory -Force "$to/bin", "$to/lib", "$to/include" | Out-Null
+          Copy-Item "$from/bin/togl*.dll" "$to/bin"
+          Copy-Item "$from/lib/togl.lib" "$to/lib"
+          Copy-Item "$from/include/togl" "$to/include" -Recurse
+          if (-not (Get-ChildItem "$to/bin" -Filter *.dll)) { throw 'Togl has no DLL' }
+
+      - name: Save Togl
+        if: steps.togl.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ runner.temp }}/togl
+          key: ${{ steps.names.outputs.togl }}
+
+      - name: Add DLL folders to PATH
+        run: |
+          "$env:RUNNER_TEMP\togl\bin" >> $env:GITHUB_PATH
+          "$env:ProgramFiles\OpenSSL\bin" >> $env:GITHUB_PATH
+
+      - name: Restore BRL-CAD
+        id: build
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            build
+            !build/**/*.obj
+          key: ${{ steps.names.outputs.build }}
+
+      - name: Configure BRL-CAD
+        if: steps.build.outputs.cache-hit != 'true'
+        run: |
+          . ./logged.ps1
+          Invoke-Logged results/brlcad-configure.txt {
+            cmake -S brlcad -B build -G Ninja "-DCMAKE_C_COMPILER=cl.exe" "-DCMAKE_CXX_COMPILER=cl.exe" "-DBRLCAD_EXT_DIR=$env:RUNNER_TEMP/bext_output" "-DTOGL_ROOT=$env:RUNNER_TEMP/togl" -DCMAKE_BUILD_TYPE=Release -DBRLCAD_ENABLE_QT=OFF -DBRLCAD_ENABLE_GDAL=OFF -DBRLCAD_ENABLE_STEP=OFF "-DOPENSSL_ROOT_DIR=$env:ProgramFiles/OpenSSL"
+          }
+          $found = Select-String -Path build/CMakeCache.txt -Pattern '^TOGL_(LIBRARY|INCLUDE_DIR):.*' | ForEach-Object { $_.Matches[0].Value }
+          $found
+          if (@($found | Where-Object { $_ -match '=.*togl' -and $_ -notmatch 'NOTFOUND' }).Count -ne 2) { throw 'BRL-CAD did not find Togl' }
+
+      - name: Build BRL-CAD
+        if: steps.build.outputs.cache-hit != 'true'
+        run: |
+          . ./logged.ps1
+          Invoke-Logged results/brlcad-build.txt { ninja -C build -k 20 }
+          $tests = @(ninja -C build -t targets all | Select-String '^((test_dm_|dm_)\w+): phony' | ForEach-Object { $_.Matches[0].Groups[1].Value } | Sort-Object -Unique)
+          Write-Host "Test programs: $tests"
+          Invoke-Logged results/tests-build.txt { ninja -C build -k 20 $tests }
+
+      - name: Save BRL-CAD
+        if: steps.build.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            build
+            !build/**/*.obj
+          key: ${{ steps.names.outputs.build }}
+
+      - name: Test with Windows' own OpenGL
+        run: brlcad/.github/mged_windows/run.ps1 -Build "$PWD\build" -Results "$PWD\results" -OpenGL windows -Displays togl
+
+      - name: Test with Mesa
+        run: |
+          Invoke-WebRequest $env:MESA_URL -OutFile mesa.7z
+          if ((Get-FileHash mesa.7z -Algorithm SHA256).Hash -ne $env:MESA_SHA256) { throw 'Mesa checksum mismatch' }
+          7z x mesa.7z -omesa_dist -y | Out-Null
+          if ($LASTEXITCODE) { throw 'Could not unpack Mesa' }
+          # Windows looks for DLLs next to the program first.
+          $folders = @("$PWD\build\bin") + @(Get-ChildItem build -Recurse -Filter 'test_dm_*.exe' | ForEach-Object { $_.Directory.FullName }) | Sort-Object -Unique
+          foreach ($folder in $folders) { Copy-Item mesa_dist/x64/*.dll $folder }
+          $env:GALLIUM_DRIVER = 'llvmpipe'
+          # wgl is there to compare with.
+          brlcad/.github/mged_windows/run.ps1 -Build "$PWD\build" -Results "$PWD\results" -OpenGL mesa -Displays togl, wgl
+
+      - name: Upload the results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mged-windows
+          path: results
+
+      - name: Check the results
+        run: |
+          $failed = @(Get-Content results/failed-*.txt | Where-Object { $_ })
+          if ($failed) { throw "Failed: $($failed -join ', ')" }
