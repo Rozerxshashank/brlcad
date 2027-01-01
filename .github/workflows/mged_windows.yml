@@ -188,6 +188,26 @@ jobs:
             !build/**/*.obj
           key: ${{ steps.names.outputs.build }}
 
+      # Built like libdm's own Tk test, whose objects are not in the cache.
+      - name: Build the probe
+        continue-on-error: true
+        run: |
+          . ./logged.ps1
+          $command = ninja -C build -t commands test_dm_tk_gl | Where-Object { $_ -match 'tk_gl\.cpp"?\s*$' } | Select-Object -Last 1
+          if (-not $command) { throw 'No build command for the Tk test' }
+          $options = @([regex]::Matches($command, '(?<=\s)[-/](D|I|external:I)\s*("[^"]*"|\S+)') | ForEach-Object { $_.Value.Replace('"', '') -replace '^(\S*?[DI])\s+', '$1' })
+          function Find-Lib($pattern) {
+            $lib = Get-ChildItem build, "$env:RUNNER_TEMP/bext_output/install/lib" -Recurse -Filter *.lib | Where-Object Name -Match $pattern | Select-Object -First 1
+            if (-not $lib) { throw "No library matches $pattern" }
+            $lib.FullName
+          }
+          $libs = '^libdm\.lib$', '^libbv\.lib$', '^libbu\.lib$', '^tcl8\.?6t?\.lib$', '^tk8\.?6t?\.lib$' | ForEach-Object { Find-Lib $_ }
+          Push-Location build
+          Invoke-Logged ../results/probe-build.txt {
+            cl /nologo /EHsc /MD /std:c++17 /external:W0 $options ../brlcad/.github/mged_windows/tk_probe.cpp /Fo:tk_probe.obj /Fe:bin\tk_probe.exe /link $libs
+          }
+          Pop-Location
+
       - name: Test with Windows' own OpenGL
         run: brlcad/.github/mged_windows/run.ps1 -Build "$PWD\build" -Results "$PWD\results" -OpenGL windows -Displays togl
 

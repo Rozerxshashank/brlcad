@@ -31,9 +31,25 @@ New-Item -ItemType Directory -Force $Results | Out-Null
 $log = "$Results\ctest-$OpenGL.txt"
 ctest --test-dir $Build -C Release -R '^dm_' --output-on-failure 2>&1 | Out-File $log -Encoding utf8
 $passed = $LASTEXITCODE -eq 0
-if (-not $passed) { $failed += "dm tests with $OpenGL OpenGL" }
+# The wgl display manager is only there to compare with.
+$broken = @(Select-String -Path $log -Pattern '^\s*\d+ - (\S+) \(' | ForEach-Object { $_.Matches[0].Groups[1].Value } | Where-Object { $_ -notmatch '_wgl$' })
+if ($broken) { $failed += "$($broken -join ', ') with $OpenGL OpenGL" }
+elseif (-not $passed -and -not (Select-String -Path $log -Pattern 'The following tests FAILED' -Quiet)) { $failed += "ctest with $OpenGL OpenGL" }
 $lines = Get-Content $log | Where-Object { $_ -notmatch '^\s*Start\s|^\s*$' }
 Write-Result "dm tests with $OpenGL OpenGL" (($lines | Select-Object -Last 90) -join "`n") $passed
+
+# When a picture can be read back.
+$env:BRLCAD_ROOT = $Build
+foreach ($display in 'togl', 'wgl') {
+  $probe = "$Build\bin\tk_probe.exe"
+  if (-not (Test-Path $probe)) { continue }
+  $log = "$Results\probe-$OpenGL-$display.txt"
+  $run = Start-Process $probe -ArgumentList $display -PassThru -NoNewWindow -RedirectStandardOutput $log -RedirectStandardError "$log.errors"
+  $null = $run.Handle
+  if ($run.WaitForExit(60000)) { $ended = 'exit code {0} (0x{0:X8})' -f $run.ExitCode } else { $run.Kill(); $ended = 'no answer after 60 seconds' }
+  Write-Result "probe $display with $OpenGL OpenGL" ((@(Get-Content $log) + @(Get-Content "$log.errors") + $ended) -join "`n") $true
+}
+Remove-Item Env:BRLCAD_ROOT
 
 # MGED itself.
 foreach ($display in $Displays) {
@@ -93,7 +109,7 @@ foreach ($display in $Displays) {
   $report = if (Test-Path "$out\result.txt") { @(Get-Content "$out\result.txt") } else { @('no result file') }
   $passed = $report -contains 'RESULT passed'
   if (-not $passed) {
-    $failed += "MGED $display with $OpenGL OpenGL"
+    if ($display -ne 'wgl') { $failed += "MGED $display with $OpenGL OpenGL" }
     $report += '--- output'
     $report += @($text -split "`r?`n" | Select-Object -Last 30)
   }

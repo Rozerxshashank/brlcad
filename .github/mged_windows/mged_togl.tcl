@@ -70,8 +70,9 @@ proc check_picture {name window {color "0 0 50"}} {
     check [expr {$width == $scale * $tk_width && $height == $scale * $tk_height}] \
 	"$name: picture has the window's size, ${tk_width}x$tk_height"
     check [expr {$background eq $color}] "$name: picture has the background color $color"
-    # The model was fitted to the view, so it stays centered at any size.
-    check [expr {$drawn > 500 && abs($middle - 50) <= 10 && $tall >= 40}] \
+    # The model was fitted to the view, so it stays centered at any size and
+    # keeps clear of the edges.  The side views are lower than the others.
+    check [expr {$drawn > 500 && abs($middle - 50) <= 10 && $tall >= 20 && $tall <= 90}] \
 	"$name: picture shows the whole model"
 }
 
@@ -80,6 +81,8 @@ proc run_checks {} {
     set id [lindex $mged_players 0]
 
     mged_layout_set_mode $id combined
+    # Leave most of a small screen to the graphics.
+    $mged_gui($id,cmd_text) configure -height 4
     pause 500
     set window $mged_gui($id,active_dm)
     set top [winfo toplevel $window]
