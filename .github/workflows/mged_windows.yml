@@ -201,7 +201,7 @@ jobs:
             if (-not $lib) { throw "No library matches $pattern" }
             $lib.FullName
           }
-          $libs = '^libdm\.lib$', '^libbv\.lib$', '^libbu\.lib$', '^tcl8\.?6t?\.lib$', '^tk8\.?6t?\.lib$' | ForEach-Object { Find-Lib $_ }
+          $libs = '^libdm\.lib$', '^libbv\.lib$', '^libbu\.lib$', '^libicv\.lib$', '^tcl8\.?6t?\.lib$', '^tk8\.?6t?\.lib$' | ForEach-Object { Find-Lib $_ }
           Push-Location build
           Invoke-Logged ../results/probe-build.txt {
             cl /nologo /EHsc /MD /std:c++17 /external:W0 $options ../brlcad/.github/mged_windows/tk_probe.cpp /Fo:tk_probe.obj /Fe:bin\tk_probe.exe /link $libs

@@ -21,6 +21,7 @@
 #include "bu/malloc.h"
 #include "bv.h"
 #include "dm.h"
+#include "../../src/libdm/tests/framebuffer_contract.h"
 
 static Tcl_Interp *interp;
 
@@ -44,20 +45,51 @@ tcl(const char *command)
     return false;
 }
 
-/* Draw the test's line and text. */
+/* Draw the test's line and text, the line from a display list if given. */
 static void
-draw(struct dm *dmp)
+draw(struct dm *dmp, int list)
 {
     bool ok = dm_draw_begin(dmp) == BRLCAD_OK;
     ok = dm_set_light(dmp, 0) == BRLCAD_OK && ok;
     ok = dm_hud_begin(dmp) == BRLCAD_OK && ok;
     ok = dm_set_fg(dmp, 0, 255, 0, 0, 1.0) == BRLCAD_OK && ok;
-    ok = dm_draw_line_2d(dmp, -0.5, 0, 0.5, 0) == BRLCAD_OK && ok;
+    if (list)
+	ok = dm_draw_dlist(dmp, list) == BRLCAD_OK && ok;
+    else
+	ok = dm_draw_line_2d(dmp, -0.5, 0, 0.5, 0) == BRLCAD_OK && ok;
     ok = dm_draw_string_2d(dmp, "Tk", -0.8, 0.5, 12, 0) == BRLCAD_OK && ok;
     ok = dm_hud_end(dmp) == BRLCAD_OK && ok;
     ok = dm_draw_end(dmp) == BRLCAD_OK && ok;
     if (!ok)
 	printf("FAIL drawing\n");
+}
+
+/* Draw a line that only a widened depth range keeps visible. */
+static void
+draw_deep(struct dm *dmp)
+{
+    point_t start = {-0.5, 0.0, 5.0};
+    point_t end = {0.5, 0.0, 5.0};
+    mat_t identity = MAT_INIT_IDN;
+    bool ok = dm_draw_begin(dmp) == BRLCAD_OK;
+    ok = dm_set_light(dmp, 0) == BRLCAD_OK && ok;
+    ok = dm_loadmatrix(dmp, identity, 0) == BRLCAD_OK && ok;
+    ok = dm_set_fg(dmp, 0, 255, 0, 0, 1.0) == BRLCAD_OK && ok;
+    ok = dm_draw_line_3d(dmp, start, end) == BRLCAD_OK && ok;
+    ok = dm_draw_end(dmp) == BRLCAD_OK && ok;
+    if (!ok)
+	printf("FAIL drawing the deep line\n");
+}
+
+static const int DEEP = -1;
+
+static void
+draw_any(struct dm *dmp, int what)
+{
+    if (what == DEEP)
+	draw_deep(dmp);
+    else
+	draw(dmp, what);
 }
 
 /* Returns the number of pure green pixels; describes the picture. */
@@ -77,8 +109,14 @@ look(struct dm *dmp, char *text, size_t size)
 	black += !p[0] && !p[1] && !p[2];
 	white += p[0] == 255 && p[1] == 255 && p[2] == 255;
     }
-    const unsigned char *m = image + (pixels / 2) * 4;
-    snprintf(text, size, "%dx%d, %ld green, %ld black, %ld white of %ld, one pixel is %d %d %d",
+    /* The greenest pixel, in case the line is there in another shade. */
+    const unsigned char *m = image;
+    for (long i = 0; i < pixels; ++i) {
+	const unsigned char *p = image + i * 4;
+	if (2 * p[1] - p[0] - p[2] > 2 * m[1] - m[0] - m[2])
+	    m = p;
+    }
+    snprintf(text, size, "%dx%d, %ld green, %ld black, %ld white of %ld, greenest pixel is %d %d %d",
 	dm_get_pixel_width(dmp), dm_get_pixel_height(dmp), green, black, white, pixels, m[0], m[1], m[2]);
     bu_free(image, "picture");
     return green;
@@ -86,12 +124,12 @@ look(struct dm *dmp, char *text, size_t size)
 
 /* Draw (or only read again) until the line shows up. */
 static void
-watch(struct dm *dmp, const char *name, bool redraw)
+watch(struct dm *dmp, const char *name, bool redraw, int what = 0)
 {
     char text[256];
     const auto start = std::chrono::steady_clock::now();
-    draw(dmp);
-    for (int attempt = 1; attempt <= 30; ++attempt) {
+    draw_any(dmp, what);
+    for (int attempt = 1; attempt <= 10; ++attempt) {
 	const long green = look(dmp, text, sizeof(text));
 	const long ms = (long)std::chrono::duration_cast<std::chrono::milliseconds>(
 	    std::chrono::steady_clock::now() - start).count();
@@ -105,7 +143,7 @@ watch(struct dm *dmp, const char *name, bool redraw)
 	std::this_thread::sleep_for(std::chrono::milliseconds(50));
 	tcl("update");
 	if (redraw)
-	    draw(dmp);
+	    draw_any(dmp, what);
     }
     printf("FAIL %s: never showed up: %s\n", name, text);
 }
@@ -173,7 +211,39 @@ main(int argc, char **argv)
     tcl(".host configure -width 384 -height 256; update");
     dm_configure_win(second, 1);
     watch(second, "embedded, resized", true);
+
+    struct fb *framebuffer = dm_get_fb(second);
+    exercise_framebuffer_contract(framebuffer, dm_get_pixel_width(second), dm_get_pixel_height(second));
+    watch(second, "after the framebuffer checks", true);
+    exercise_framebuffer_resize_contract(framebuffer, dm_get_pixel_width(second), dm_get_pixel_height(second));
+    watch(second, "after the framebuffer resize checks", true);
+    exercise_screenshot_contract(second);
+
+    dm_make_current(first);
+    const int list = dm_gen_dlists(first, 1);
+    dm_begin_dlist(first, list);
+    dm_draw_line_2d(first, -0.5, 0, 0.5, 0);
+    dm_end_dlist(first);
+    const bool deep = !strcmp(argv[1], "togl");
+    fastf_t bounds[6] = {-10.0, 10.0, -10.0, 10.0, -10.0, 10.0};
+    if (deep) {
+	dm_make_current(second);
+	dm_set_win_bounds(second, bounds);
+	watch(second, "deep line", true, DEEP);
+    }
+    if (dm_share_dlist(first, second) != BRLCAD_OK)
+	printf("FAIL sharing\n");
+    if (deep)
+	watch(second, "deep line after sharing", true, DEEP);
+    watch(second, "shared list", true, list);
     dm_close(first);
+    watch(second, "shared list after the first closed", true, list);
+    dm_free_dlists(second, list, 1);
+    if (dm_share_dlist(second, NULL) != BRLCAD_OK)
+	printf("FAIL stopping sharing\n");
+    if (deep)
+	watch(second, "deep line after stopping sharing", true, DEEP);
+    watch(second, "after stopping sharing", true);
     dm_close(second);
     printf("INFO done\n");
     return 0;
